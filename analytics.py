@@ -457,6 +457,7 @@ def run_all(league: str, wide: list[Path], info: Path, code_dir: Path, work: Pat
 
     ctx = {"league": league, "wide": wide, "files": files, "code": code, "work": work, "out": out,
            "merged": merged}
+    split_ctx = club_split_inputs(ctx, steps)
     done, problems = set(), []
     for s in steps:
         missing = [n for n in NEEDS.get(s, []) if n not in done]
@@ -467,10 +468,55 @@ def run_all(league: str, wide: list[Path], info: Path, code_dir: Path, work: Pat
             continue
         t = time.time()
         try:
-            STEP_FN[s](ctx)
+            STEP_FN[s](split_ctx if (split_ctx and s in SPLIT_STEPS) else ctx)
             done.add(s)
             log(f"== {s} done in {(time.time() - t) / 60:.1f} min")
         except Exception as e:  # one tool failing never stops the others
             problems.append(f"{s}: {e}")
             gh("error", f"{league}: {s}: {e}")
+    if split_ctx:
+        t = time.time()
+        n = 0
+        for folder in sorted({SPLIT_OUT[s] for s in done if s in SPLIT_OUT}):
+            d = out / folder
+            if d.is_dir():
+                n += split_ctx["split"].restore(d)
+        log(f"club split: real playerIds + club back in {n} output file(s) "
+            f"({(time.time() - t) / 60:.1f} min)")
     return problems
+
+
+# Player models that run with one id per club spell, and the output folder each
+# writes. processdata splits by club itself; the team and match tables need the
+# real ids (they join the lineup feed).
+SPLIT_STEPS = {"pmr", "drf", "sequences", "dashboards", "grades", "vaep", "playermaps"}
+SPLIT_OUT = {"pmr": "pmr", "drf": "drf", "sequences": "sequences", "dashboards": "sequences",
+             "grades": "grades", "vaep": "vaep", "playermaps": "player_maps"}
+
+
+def club_split_inputs(ctx: dict, steps: list[str]) -> dict | None:
+    """When a player played for more than one club in the league: copies of the
+    events, Pos_info and Pos_by_game_info with one id per club spell (see
+    club_split.py), for the player models. None when nobody moved."""
+    if not any(s in SPLIT_STEPS for s in steps):
+        return None
+    from club_split import ClubSplit
+    f = ctx["files"]
+    try:
+        split = ClubSplit(f["Pos_by_game_info.csv"])
+    except Exception as e:  # noqa: BLE001 - never stop the models over this
+        gh("warning", f"{ctx['league']}: club split skipped - {e}")
+        return None
+    if not split:
+        log("club split: every player had one club in this league")
+        return None
+    t = time.time()
+    d = ctx["work"] / "_club_split"
+    files = dict(f)
+    files["Pos_info.csv"] = split.table(f["Pos_info.csv"], d / "Pos_info.csv", "club")
+    files["Pos_by_game_info.csv"] = split.table(f["Pos_by_game_info.csv"],
+                                                d / "Pos_by_game_info.csv", "club")
+    wide = [split.events(w, d / "wide" / w.name) for w in ctx["wide"]]
+    log(f"club split: {split.summary()} - each club spell is its own player in "
+        f"{', '.join(sorted(SPLIT_STEPS))} ({(time.time() - t) / 60:.1f} min)")
+    return dict(ctx, wide=wide, files=files, split=split)
