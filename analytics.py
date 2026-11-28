@@ -494,29 +494,55 @@ SPLIT_OUT = {"pmr": "pmr", "drf": "drf", "sequences": "sequences", "dashboards":
              "grades": "grades", "vaep": "vaep", "playermaps": "player_maps"}
 
 
+def _load_club_split(code: Code):
+    """ClubSplit from club_split.py next to this file, else from Drive _code."""
+    try:
+        from club_split import ClubSplit
+        return ClubSplit
+    except ImportError:
+        pass
+    import importlib.util
+    for cand in (HERE / "club_split.py", code.find("club_split.py", required=False)):
+        if cand and Path(cand).is_file():
+            spec = importlib.util.spec_from_file_location("club_split", cand)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["club_split"] = mod
+            spec.loader.exec_module(mod)
+            return mod.ClubSplit
+    return None
+
+
 def club_split_inputs(ctx: dict, steps: list[str]) -> dict | None:
     """When a player played for more than one club in the league: copies of the
     events, Pos_info and Pos_by_game_info with one id per club spell (see
     club_split.py), for the player models. None when nobody moved."""
     if not any(s in SPLIT_STEPS for s in steps):
         return None
-    from club_split import ClubSplit
+    try:
+        ClubSplit = _load_club_split(ctx["code"])
+    except Exception as e:  # noqa: BLE001
+        gh("warning", f"{ctx['league']}: club_split.py could not be loaded - {e}")
+        return None
+    if ClubSplit is None:
+        gh("warning", f"{ctx['league']}: club_split.py not found (repo or Drive _code) - "
+                      f"players with two clubs are not split by club in this run")
+        return None
     f = ctx["files"]
+    t = time.time()
     try:
         split = ClubSplit(f["Pos_by_game_info.csv"])
+        if not split:
+            log("club split: every player had one club in this league")
+            return None
+        d = ctx["work"] / "_club_split"
+        files = dict(f)
+        files["Pos_info.csv"] = split.table(f["Pos_info.csv"], d / "Pos_info.csv", "club")
+        files["Pos_by_game_info.csv"] = split.table(f["Pos_by_game_info.csv"],
+                                                    d / "Pos_by_game_info.csv", "club")
+        wide = [split.events(w, d / "wide" / w.name) for w in ctx["wide"]]
     except Exception as e:  # noqa: BLE001 - never stop the models over this
         gh("warning", f"{ctx['league']}: club split skipped - {e}")
         return None
-    if not split:
-        log("club split: every player had one club in this league")
-        return None
-    t = time.time()
-    d = ctx["work"] / "_club_split"
-    files = dict(f)
-    files["Pos_info.csv"] = split.table(f["Pos_info.csv"], d / "Pos_info.csv", "club")
-    files["Pos_by_game_info.csv"] = split.table(f["Pos_by_game_info.csv"],
-                                                d / "Pos_by_game_info.csv", "club")
-    wide = [split.events(w, d / "wide" / w.name) for w in ctx["wide"]]
     log(f"club split: {split.summary()} - each club spell is its own player in "
         f"{', '.join(sorted(SPLIT_STEPS))} ({(time.time() - t) / 60:.1f} min)")
     return dict(ctx, wide=wide, files=files, split=split)
