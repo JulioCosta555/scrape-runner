@@ -19,8 +19,12 @@ on:
     - cron: "23 2 * * 1"     # Mondays 02:23 UTC
   workflow_dispatch:
     inputs:
+      players:
+        description: "Only the first N players of the parquet - rounds continue until all N are done (empty = all)"
+        required: false
+        default: ""
       limit:
-        description: "Test: only this many players per runner (empty = all)"
+        description: "Quick test: only this many players per runner, one round only (empty = no limit)"
         required: false
         default: ""
       delay:
@@ -44,7 +48,8 @@ env:
   DRIVE: gdrive:scrape
   TM_MATCHED: matched_wider_leagues.parquet
   SHARDS: "4"
-  TM_DELAY: ${{ inputs.delay || vars.TM_DELAY || '3' }}   # seconds between requests (input > repo variable > 3)
+  TM_DELAY: ${{ inputs.delay || vars.TM_DELAY || '3' }}
+  TM_PLAYERS: ${{ inputs.players }}           # empty = every player   # seconds between requests (input > repo variable > 3)
   MAX_ROUNDS: "12"           # each round gets new runners (new addresses), see below
   PYTHON_VERSION: "3.12"
 
@@ -86,6 +91,7 @@ jobs:
           TMW=tm_weekly.py; [ -f code/tm_weekly.py ] && TMW=code/tm_weekly.py
           echo "using $TMW, and $( [ -f code/transfermarkt.py ] && echo code/transfermarkt.py || echo the repo transfermarkt.py)"
           python "$TMW" fetch --matched "code/$TM_MATCHED" --state state --parts parts \
+            --players "${TM_PLAYERS:-0}" \
             --tm-script code/transfermarkt.py --shard ${{ matrix.shard }} --shards "$SHARDS" \
             --budget-min 320 --delay "${TM_DELAY:-3}" \
             ${{ inputs.limit != '' && format('--limit {0}', inputs.limit) || '' }}
@@ -130,7 +136,8 @@ jobs:
         id: combine
         run: |
           TMW=tm_weekly.py; [ -f code/tm_weekly.py ] && TMW=code/tm_weekly.py
-          python "$TMW" combine --matched "code/$TM_MATCHED" --state state --parts parts >> "$GITHUB_OUTPUT"
+          python "$TMW" combine --matched "code/$TM_MATCHED" --state state --parts parts \
+            --players "${TM_PLAYERS:-0}" >> "$GITHUB_OUTPUT"
       - name: Save to Drive
         run: |
           rclone copy state "$DRIVE/_transfermarkt" --include "/transfermarkt_*" --include "/_state_info.parquet"
@@ -150,7 +157,8 @@ jobs:
           if [ "${REMAINING:-0}" -gt 0 ] && [ "$ROUND" -lt "$MAX_ROUNDS" ]; then
             echo "$REMAINING player(s) left - starting round $((ROUND + 1))"
             gh workflow run transfermarkt-weekly.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
-              -f round=$((ROUND + 1)) ${TM_DELAY_IN:+-f delay=$TM_DELAY_IN}
+              -f round=$((ROUND + 1)) ${TM_DELAY_IN:+-f delay=$TM_DELAY_IN} \
+              ${TM_PLAYERS:+-f players=$TM_PLAYERS}
           elif [ "${REMAINING:-0}" -gt 0 ]; then
             echo "::warning::$REMAINING player(s) still left after $MAX_ROUNDS rounds - next week's run carries on"
           else
