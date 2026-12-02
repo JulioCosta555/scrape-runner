@@ -1,0 +1,145 @@
+name: transfermarkt-weekly
+
+# Once a week: Transfermarkt profile + market-value history for every player in
+# matched_wider_leagues.parquet (Drive _code), saved to Drive scrape/_transfermarkt/:
+#   transfermarkt_info.parquet    one row per player (with the Scoresway playerId)
+#   transfermarkt_values.parquet  every market value Transfermarkt has recorded
+#   transfermarkt_status.json     how many are done / still to fetch
+# The daily publish puts the two tables on R2 as All_leagues/transfermarkt/.
+#
+# Transfermarkt blocks fast clients, so each runner asks once every 3 s. 4 runners
+# share the players; if they cannot finish inside the time limit (or get blocked),
+# the run starts a follow-up run that carries on - up to 5 rounds a week. Players
+# fetched in the last 6 days are never asked for again.
+
+on:
+  schedule:
+    - cron: "23 2 * * 1"     # Mondays 02:23 UTC
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Test: only this many players per runner (empty = all)"
+        required: false
+        default: ""
+      round:
+        description: "Follow-up round (set automatically)"
+        required: false
+        default: "1"
+
+permissions:
+  contents: read
+  actions: write             # to start the follow-up round
+
+concurrency:
+  group: transfermarkt
+  cancel-in-progress: false
+
+env:
+  DRIVE: gdrive:scrape
+  TM_MATCHED: matched_wider_leagues.parquet
+  SHARDS: "4"
+  MAX_ROUNDS: "5"
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install pandas pyarrow requests beautifulsoup4
+      - name: Install rclone
+        run: curl -fsSL https://rclone.org/install.sh | sudo bash
+      - name: Google Drive login
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          if [ -z "$RCLONE_CONF" ]; then echo "::error::Add the RCLONE_CONF secret (see README)"; exit 1; fi
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+      - name: Get the player list and last week's state
+        run: |
+          rclone copy "$DRIVE/_code" code --include "/$TM_MATCHED" --include "/transfermarkt.py" \
+            --include "/tm_weekly.py"
+          if [ ! -f "code/$TM_MATCHED" ]; then
+            echo "::error::$TM_MATCHED is not in Drive _code - upload it there"; exit 1
+          fi
+          rclone copy "$DRIVE/_transfermarkt" state --include "/_state_info.parquet" || true
+      - name: Fetch (shard ${{ matrix.shard }})
+        run: |
+          # your copies in Drive _code win; the repo copies are the fallback
+          TMW=tm_weekly.py; [ -f code/tm_weekly.py ] && TMW=code/tm_weekly.py
+          echo "using $TMW, and $( [ -f code/transfermarkt.py ] && echo code/transfermarkt.py || echo the repo transfermarkt.py)"
+          python "$TMW" fetch --matched "code/$TM_MATCHED" --state state --parts parts \
+            --tm-script code/transfermarkt.py --shard ${{ matrix.shard }} --shards "$SHARDS" \
+            --budget-min 320 ${{ inputs.limit != '' && format('--limit {0}', inputs.limit) || '' }}
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: tm-parts-${{ matrix.shard }}
+          path: parts/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  combine:
+    needs: fetch
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install pandas pyarrow
+      - name: Install rclone
+        run: curl -fsSL https://rclone.org/install.sh | sudo bash
+      - name: Google Drive login
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+      - name: Get the player list and last week's tables
+        run: |
+          rclone copy "$DRIVE/_code" code --include "/$TM_MATCHED" --include "/tm_weekly.py"
+          rclone copy "$DRIVE/_transfermarkt" state || true
+      - uses: actions/download-artifact@v4
+        continue-on-error: true      # no parts at all = nothing new this round
+        with:
+          pattern: tm-parts-*
+          path: parts
+          merge-multiple: true
+      - name: Combine
+        id: combine
+        run: |
+          TMW=tm_weekly.py; [ -f code/tm_weekly.py ] && TMW=code/tm_weekly.py
+          python "$TMW" combine --matched "code/$TM_MATCHED" --state state --parts parts >> "$GITHUB_OUTPUT"
+      - name: Save to Drive
+        run: |
+          rclone copy state "$DRIVE/_transfermarkt" --include "/transfermarkt_*" --include "/_state_info.parquet"
+          cat state/transfermarkt_status.json
+      - name: Start a follow-up round if players are left
+        if: ${{ inputs.limit == '' || github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REMAINING: ${{ steps.combine.outputs.remaining }}
+          PROGRESS: ${{ steps.combine.outputs.progress }}
+          ROUND: ${{ inputs.round || '1' }}
+        run: |
+          if [ "${REMAINING:-0}" -gt 0 ] && [ "${PROGRESS:-0}" -gt 0 ] && [ "$ROUND" -lt "$MAX_ROUNDS" ]; then
+            echo "$REMAINING player(s) left - starting round $((ROUND + 1))"
+            gh workflow run transfermarkt-weekly.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+              -f round=$((ROUND + 1))
+          elif [ "${REMAINING:-0}" -gt 0 ] && [ "${PROGRESS:-0}" -eq 0 ]; then
+            echo "::warning::$REMAINING player(s) left but nothing new was fetched (Transfermarkt is blocking) - next week's run retries them"
+          else
+            echo "done for this week (${REMAINING:-0} left)"
+          fi
