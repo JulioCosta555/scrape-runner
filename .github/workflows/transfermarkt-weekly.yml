@@ -54,7 +54,8 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - run: pip install pandas pyarrow requests beautifulsoup4
+      # brotli: Transfermarkt sends Brotli-compressed pages to clients that accept them
+      - run: pip install pandas pyarrow requests beautifulsoup4 brotli
       - name: Install rclone
         run: curl -fsSL https://rclone.org/install.sh | sudo bash
       - name: Google Drive login
