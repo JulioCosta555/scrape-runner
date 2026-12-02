@@ -1,24 +1,31 @@
 name: transfermarkt-weekly
 
-# Once a week: Transfermarkt profile + market-value history for every player in
-# matched_wider_leagues.parquet (Drive _code), saved to Drive scrape/_transfermarkt/:
+# Transfermarkt profile + market-value history for every player in
+# matched_wider_leagues.parquet (Drive _code), kept in Drive scrape/_transfermarkt/:
 #   transfermarkt_info.parquet    one row per player (with the Scoresway playerId)
 #   transfermarkt_values.parquet  every market value Transfermarkt has recorded
-#   transfermarkt_status.json     how many are done / still to fetch
+#   transfermarkt_status.json     how many are done / still to do
 # The daily publish puts the two tables on R2 as All_leagues/transfermarkt/.
 #
-# Transfermarkt blocks fast clients, so each runner asks once every 3 s. 4 runners
-# share the players; if they cannot finish inside the time limit (or get blocked),
-# the run starts a follow-up run that carries on - up to 12 rounds a week.
-# Transfermarkt refuses some runners' addresses outright; such a runner stops after
-# a few players and the next round (new runners, new addresses) takes them over. Players
-# fetched in the last 6 days are never asked for again.
+# First pull: every player gets a full fetch (profile + value history).
+# Every week after that: a light check - only the value history (one request) -
+# and the profile again only for players where something changed (new value,
+# new club, new valuation). Every profile is fetched again once a month anyway.
+#
+# Transfermarkt accepts some GitHub runners' addresses and refuses others. So many
+# runners work at once (each a fresh chance), each asks once every 3 s, a refused
+# one stops after a few players, and the run keeps starting new rounds (new runners,
+# players dealt out again) until everyone is done - up to MAX_ROUNDS a week.
 
 on:
   schedule:
     - cron: "23 2 * * 1"     # Mondays 02:23 UTC
   workflow_dispatch:
     inputs:
+      runners:
+        description: "Runners at once (default 12; 20 for the first full pull - it is GitHub's limit for the whole account, so the daily run waits meanwhile)"
+        required: false
+        default: ""
       players:
         description: "Only the first N players of the parquet - rounds continue until all N are done (empty = all)"
         required: false
@@ -28,7 +35,7 @@ on:
         required: false
         default: ""
       delay:
-        description: "Seconds between requests per runner (default 3; try 6-10 if most come back empty)"
+        description: "Seconds between requests per runner (default 3)"
         required: false
         default: ""
       round:
@@ -47,20 +54,33 @@ concurrency:
 env:
   DRIVE: gdrive:scrape
   TM_MATCHED: matched_wider_leagues.parquet
-  SHARDS: "4"
-  TM_DELAY: ${{ inputs.delay || vars.TM_DELAY || '3' }}
-  TM_PLAYERS: ${{ inputs.players }}           # empty = every player   # seconds between requests (input > repo variable > 3)
-  MAX_ROUNDS: "12"           # each round gets new runners (new addresses), see below
+  TM_RUNNERS: ${{ inputs.runners || vars.TM_RUNNERS || '12' }}   # input > repo variable > 12
+  TM_DELAY: ${{ inputs.delay || vars.TM_DELAY || '3' }}         # seconds between requests
+  TM_PLAYERS: ${{ inputs.players }}                              # empty = every player
+  TM_ROUND: ${{ inputs.round || '1' }}
+  MAX_ROUNDS: "12"
   PYTHON_VERSION: "3.12"
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      runners: ${{ steps.r.outputs.runners }}
+    steps:
+      - id: r
+        run: |
+          n=$(( TM_RUNNERS > 0 ? TM_RUNNERS : 12 )); n=$(( n > 20 ? 20 : n ))
+          echo "runners=[$(seq -s, 0 $((n - 1)))]" >> "$GITHUB_OUTPUT"
+          echo "$n runners, round $TM_ROUND"
+
   fetch:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: ${{ fromJSON(needs.plan.outputs.runners) }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -77,7 +97,7 @@ jobs:
           if [ -z "$RCLONE_CONF" ]; then echo "::error::Add the RCLONE_CONF secret (see README)"; exit 1; fi
           mkdir -p ~/.config/rclone
           printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
-      - name: Get the player list and last week's state
+      - name: Get the player list and the state so far
         run: |
           rclone copy "$DRIVE/_code" code --include "/$TM_MATCHED" --include "/transfermarkt.py" \
             --include "/tm_weekly.py"
@@ -85,15 +105,15 @@ jobs:
             echo "::error::$TM_MATCHED is not in Drive _code - upload it there"; exit 1
           fi
           rclone copy "$DRIVE/_transfermarkt" state --include "/_state_info.parquet" || true
-      - name: Fetch (shard ${{ matrix.shard }})
+      - name: Fetch (runner ${{ matrix.shard }})
         run: |
           # your copies in Drive _code win; the repo copies are the fallback
           TMW=tm_weekly.py; [ -f code/tm_weekly.py ] && TMW=code/tm_weekly.py
           echo "using $TMW, and $( [ -f code/transfermarkt.py ] && echo code/transfermarkt.py || echo the repo transfermarkt.py)"
           python "$TMW" fetch --matched "code/$TM_MATCHED" --state state --parts parts \
-            --players "${TM_PLAYERS:-0}" \
-            --tm-script code/transfermarkt.py --shard ${{ matrix.shard }} --shards "$SHARDS" \
-            --budget-min 320 --delay "${TM_DELAY:-3}" \
+            --players "${TM_PLAYERS:-0}" --round "$TM_ROUND" \
+            --tm-script code/transfermarkt.py --shard ${{ matrix.shard }} \
+            --shards "${{ strategy.job-total }}" --budget-min 320 --delay "${TM_DELAY:-3}" \
             ${{ inputs.limit != '' && format('--limit {0}', inputs.limit) || '' }}
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -122,7 +142,7 @@ jobs:
         run: |
           mkdir -p ~/.config/rclone
           printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
-      - name: Get the player list and last week's tables
+      - name: Get the player list and the tables so far
         run: |
           rclone copy "$DRIVE/_code" code --include "/$TM_MATCHED" --include "/tm_weekly.py"
           rclone copy "$DRIVE/_transfermarkt" state || true
@@ -148,19 +168,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REMAINING: ${{ steps.combine.outputs.remaining }}
           PROGRESS: ${{ steps.combine.outputs.progress }}
-          ROUND: ${{ inputs.round || '1' }}
-          TM_DELAY_IN: ${{ inputs.delay }}
+          RUNNERS_IN: ${{ inputs.runners }}
+          DELAY_IN: ${{ inputs.delay }}
         run: |
           if [ "${PROGRESS:-0}" -eq 0 ] && [ "${REMAINING:-0}" -gt 0 ]; then
-            echo "::warning::round $ROUND: every runner was refused by Transfermarkt - trying new runners"
+            echo "::warning::round $TM_ROUND: every runner was refused by Transfermarkt - trying new runners"
           fi
-          if [ "${REMAINING:-0}" -gt 0 ] && [ "$ROUND" -lt "$MAX_ROUNDS" ]; then
-            echo "$REMAINING player(s) left - starting round $((ROUND + 1))"
+          if [ "${REMAINING:-0}" -gt 0 ] && [ "$TM_ROUND" -lt "$MAX_ROUNDS" ]; then
+            echo "$REMAINING player(s) left - starting round $((TM_ROUND + 1))"
             gh workflow run transfermarkt-weekly.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
-              -f round=$((ROUND + 1)) ${TM_DELAY_IN:+-f delay=$TM_DELAY_IN} \
-              ${TM_PLAYERS:+-f players=$TM_PLAYERS}
+              -f round=$((TM_ROUND + 1)) ${RUNNERS_IN:+-f runners=$RUNNERS_IN} \
+              ${DELAY_IN:+-f delay=$DELAY_IN} ${TM_PLAYERS:+-f players=$TM_PLAYERS}
           elif [ "${REMAINING:-0}" -gt 0 ]; then
             echo "::warning::$REMAINING player(s) still left after $MAX_ROUNDS rounds - next week's run carries on"
           else
-            echo "done for this week (${REMAINING:-0} left)"
+            echo "all done (${REMAINING:-0} left)"
           fi
