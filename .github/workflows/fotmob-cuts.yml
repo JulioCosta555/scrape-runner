@@ -1,0 +1,89 @@
+name: fotmob-cuts
+
+# Once a week: FotMob player cut-outs for every fotmob_id in wider_tm_ids.csv
+# (Drive _code), committed to your cuts repo as images/<fotmob_id>.png - only the
+# ones it does not have yet - plus cuts_index.csv (which player each image is).
+# See fotmob_cuts.py.
+#
+# Token with write access to the cuts repo: the CUTS_TOKEN secret if you add one
+# (Settings > Secrets and variables > Actions), otherwise the GITHUB_TOKEN file in
+# Drive _code. Either way it is masked in the logs.
+
+on:
+  schedule:
+    - cron: "37 1 * * 1"     # Mondays 01:37 UTC
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Test: only this many new images (empty = all)"
+        required: false
+        default: ""
+      refresh:
+        description: "Download every image again (replaces changed photos)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fotmob-cuts
+  cancel-in-progress: false
+
+env:
+  DRIVE: gdrive:scrape
+  CUTS_IDS: wider_tm_ids.csv
+  CUTS_REPO: ${{ vars.CUTS_REPO || 'JulioCosta555/2026_27_cuts' }}
+  CUTS_BRANCH: ${{ vars.CUTS_BRANCH || 'main' }}
+
+jobs:
+  cuts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install pandas requests
+      - name: Install rclone
+        run: curl -fsSL https://rclone.org/install.sh | sudo bash
+      - name: Google Drive login
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          if [ -z "$RCLONE_CONF" ]; then echo "::error::Add the RCLONE_CONF secret (see README)"; exit 1; fi
+          mkdir -p ~/.config/rclone
+          printf '%s\n' "$RCLONE_CONF" > ~/.config/rclone/rclone.conf
+      - name: Get the id list (and fotmob_cuts.py, if you keep a copy in _code)
+        run: |
+          rclone copy "$DRIVE/_code" code --include "/$CUTS_IDS" --include "/fotmob_cuts.py"
+          if [ ! -f "code/$CUTS_IDS" ]; then echo "::error::$CUTS_IDS is not in Drive _code"; exit 1; fi
+      - name: Token for the cuts repo
+        env:
+          SECRET_TOKEN: ${{ secrets.CUTS_TOKEN }}
+        run: |
+          if [ -n "$SECRET_TOKEN" ]; then
+            echo "using the CUTS_TOKEN secret"
+            TOKEN="$SECRET_TOKEN"
+          else
+            # the GITHUB_TOKEN file in Drive _code (plain text or rich text / .rtf)
+            mkdir -p tok
+            rclone copy "$DRIVE/_code" tok --include "/GITHUB_TOKEN*" --max-depth 1
+            f=$(ls tok 2>/dev/null | head -1)
+            if [ -z "$f" ]; then
+              echo "::error::no token: add a CUTS_TOKEN secret, or a GITHUB_TOKEN file in Drive _code"; exit 1
+            fi
+            TOKEN=$(python3 -c "import re,sys; t=open(sys.argv[1],encoding='utf-8',errors='ignore').read(); m=re.search(r'(github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{30,})', t); print(m.group(1) if m else '')" "tok/$f")
+            rm -rf tok
+            if [ -z "$TOKEN" ]; then echo "::error::no GitHub token found in Drive _code/$f"; exit 1; fi
+            echo "using the token from Drive _code/$f"
+          fi
+          echo "::add-mask::$TOKEN"
+          echo "CUTS_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+      - name: Download and commit the cut-outs
+        run: |
+          S=fotmob_cuts.py; [ -f code/fotmob_cuts.py ] && S=code/fotmob_cuts.py
+          python "$S" --ids "code/$CUTS_IDS" --repo "$CUTS_REPO" --branch "$CUTS_BRANCH" \
+            ${{ inputs.limit != '' && format('--limit {0}', inputs.limit) || '' }} \
+            ${{ inputs.refresh && '--refresh' || '' }}
