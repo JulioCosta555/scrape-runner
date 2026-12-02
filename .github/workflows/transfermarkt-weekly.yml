@@ -9,7 +9,9 @@ name: transfermarkt-weekly
 #
 # Transfermarkt blocks fast clients, so each runner asks once every 3 s. 4 runners
 # share the players; if they cannot finish inside the time limit (or get blocked),
-# the run starts a follow-up run that carries on - up to 5 rounds a week. Players
+# the run starts a follow-up run that carries on - up to 12 rounds a week.
+# Transfermarkt refuses some runners' addresses outright; such a runner stops after
+# a few players and the next round (new runners, new addresses) takes them over. Players
 # fetched in the last 6 days are never asked for again.
 
 on:
@@ -19,6 +21,10 @@ on:
     inputs:
       limit:
         description: "Test: only this many players per runner (empty = all)"
+        required: false
+        default: ""
+      delay:
+        description: "Seconds between requests per runner (default 3; try 6-10 if most come back empty)"
         required: false
         default: ""
       round:
@@ -38,7 +44,8 @@ env:
   DRIVE: gdrive:scrape
   TM_MATCHED: matched_wider_leagues.parquet
   SHARDS: "4"
-  MAX_ROUNDS: "5"
+  TM_DELAY: ${{ inputs.delay || vars.TM_DELAY || '3' }}   # seconds between requests (input > repo variable > 3)
+  MAX_ROUNDS: "12"           # each round gets new runners (new addresses), see below
   PYTHON_VERSION: "3.12"
 
 jobs:
@@ -80,7 +87,8 @@ jobs:
           echo "using $TMW, and $( [ -f code/transfermarkt.py ] && echo code/transfermarkt.py || echo the repo transfermarkt.py)"
           python "$TMW" fetch --matched "code/$TM_MATCHED" --state state --parts parts \
             --tm-script code/transfermarkt.py --shard ${{ matrix.shard }} --shards "$SHARDS" \
-            --budget-min 320 ${{ inputs.limit != '' && format('--limit {0}', inputs.limit) || '' }}
+            --budget-min 320 --delay "${TM_DELAY:-3}" \
+            ${{ inputs.limit != '' && format('--limit {0}', inputs.limit) || '' }}
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
@@ -134,13 +142,17 @@ jobs:
           REMAINING: ${{ steps.combine.outputs.remaining }}
           PROGRESS: ${{ steps.combine.outputs.progress }}
           ROUND: ${{ inputs.round || '1' }}
+          TM_DELAY_IN: ${{ inputs.delay }}
         run: |
-          if [ "${REMAINING:-0}" -gt 0 ] && [ "${PROGRESS:-0}" -gt 0 ] && [ "$ROUND" -lt "$MAX_ROUNDS" ]; then
+          if [ "${PROGRESS:-0}" -eq 0 ] && [ "${REMAINING:-0}" -gt 0 ]; then
+            echo "::warning::round $ROUND: every runner was refused by Transfermarkt - trying new runners"
+          fi
+          if [ "${REMAINING:-0}" -gt 0 ] && [ "$ROUND" -lt "$MAX_ROUNDS" ]; then
             echo "$REMAINING player(s) left - starting round $((ROUND + 1))"
             gh workflow run transfermarkt-weekly.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
-              -f round=$((ROUND + 1))
-          elif [ "${REMAINING:-0}" -gt 0 ] && [ "${PROGRESS:-0}" -eq 0 ]; then
-            echo "::warning::$REMAINING player(s) left but nothing new was fetched (Transfermarkt is blocking) - next week's run retries them"
+              -f round=$((ROUND + 1)) ${TM_DELAY_IN:+-f delay=$TM_DELAY_IN}
+          elif [ "${REMAINING:-0}" -gt 0 ]; then
+            echo "::warning::$REMAINING player(s) still left after $MAX_ROUNDS rounds - next week's run carries on"
           else
             echo "done for this week (${REMAINING:-0} left)"
           fi
