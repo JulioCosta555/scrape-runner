@@ -39,13 +39,18 @@ DEFAULT_SKIP = {
     "vaep_seq_actions.parquet", "drf_defensive_actions_sw.csv", "sc_key_actions.csv",
     "sequences_meta.json",
 }
-ONCE = {"pitch_responsibility_grid.csv"}      # identical in every league
+ONCE = {"pitch_responsibility_grid.csv",       # identical in every league
+        "transfermarkt_info.parquet", "transfermarkt_values.parquet"}   # not per league
 TABLE_EXT = {".csv", ".parquet"}
 # files from outside analytics/ that go up too: <league>/<path> -> All_leagues/<folder>/
 EXTRA = {"info_tables/Pos_by_game_info.csv": "inputs",
          "merged/match_competition_info.csv": "matches",
          "info_tables/positions_audit.csv": "audit",
          "info_tables/positions_audit_players.csv": "audit"}
+# files for all leagues together (Drive scrape/<path> -> All_leagues/<folder>/), written by
+# the weekly Transfermarkt workflow
+GLOBAL = {"_transfermarkt/transfermarkt_info.parquet": "transfermarkt",
+          "_transfermarkt/transfermarkt_values.parquet": "transfermarkt"}
 
 
 def _escape(path: str) -> str:
@@ -82,6 +87,7 @@ def stage(leagues, remote_root: str, dest: Path, skip: set[str], rclone, log) ->
     rules = [f"- {_escape(n)}" for n in sorted(skip)]
     rules += [f"+ /{_escape(lg.name)}/analytics/**" for lg in leagues]
     rules += [f"+ /{_escape(lg.name)}/{_escape(extra)}" for lg in leagues for extra in EXTRA]
+    rules += [f"+ /{_escape(g)}" for g in GLOBAL]
     rules.append("- **")
     filt = dest.parent / "publish_filter.txt"
     filt.write_text("\n".join(rules) + "\n", encoding="utf-8")
@@ -92,6 +98,10 @@ def stage(leagues, remote_root: str, dest: Path, skip: set[str], rclone, log) ->
 def group_tables(stage_dir: Path, leagues) -> dict[tuple[str, str], list[tuple[Path, str]]]:
     """(tool folder, file name) -> [(path, league), ...] in scrape_leagues.csv order"""
     groups: dict[tuple[str, str], list[tuple[Path, str]]] = {}
+    for path, folder in GLOBAL.items():
+        p = stage_dir / path
+        if p.is_file() and p.stat().st_size > 0:
+            groups[(folder, p.name)] = [(p, "all")]
     for lg in leagues:
         for extra, folder in EXTRA.items():
             p = stage_dir / lg.name / extra
