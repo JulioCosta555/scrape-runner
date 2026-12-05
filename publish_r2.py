@@ -190,6 +190,13 @@ def publish(leagues, remote_root: str, r2_target: str, work: Path, rclone, log, 
     stage(leagues, remote_root, stage_dir, skip, rclone, log)
     groups = group_tables(stage_dir, leagues)
     log(f"{len(groups)} table(s) to merge ({time.time() - t0:.0f}s staging)")
+    found = [f"{folder}/{Path(path).name}" for path, folder in GLOBAL.items()
+             if (stage_dir / path).is_file()]
+    if found:
+        log(f"all-league tables: {', '.join(found)}")
+    else:
+        gh("notice", "publish: no Transfermarkt tables in Drive scrape/_transfermarkt/ yet - "
+                     "run the transfermarkt-weekly workflow")
 
     con = duckdb.connect()
     tmp = root / "duckdb_tmp"

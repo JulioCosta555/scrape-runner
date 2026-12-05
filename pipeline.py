@@ -784,11 +784,29 @@ def cmd_analytics(args) -> None:
         sys.exit(1)
 
 
+def _load_publish_r2():
+    """publish_r2.py from Drive _code when it is there (like the other scripts),
+    else the repo copy."""
+    import importlib.util
+    try:
+        src = find_code_file("publish_r2.py")
+    except SystemExit:
+        src = None
+    if src is None:
+        import publish_r2
+        log(f"publish_r2.py: the repo copy ({HERE / 'publish_r2.py'})")
+        return publish_r2
+    spec = importlib.util.spec_from_file_location("publish_r2", src)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["publish_r2"] = mod
+    spec.loader.exec_module(mod)
+    log(f"publish_r2.py: your copy in Drive _code")
+    return mod
+
+
 def cmd_publish(args) -> None:
     """Every league's analytics/ merged into All_leagues/ and uploaded to Cloudflare R2
     for the app. See publish_r2.py."""
-    import publish_r2
-
     target = os.environ.get("R2_REMOTE", "").strip().rstrip("/")
     if not target:
         gh("notice", "publish: no R2_REMOTE repository variable - nothing published")
@@ -797,6 +815,7 @@ def cmd_publish(args) -> None:
         raise SystemExit(f"R2_REMOTE should be 'remote:bucket', e.g. r2:football-app - got {target!r}")
     folder = os.environ.get("R2_FOLDER", "").strip().strip("/") or "All_leagues"
     fetch_code()
+    publish_r2 = _load_publish_r2()
     leagues = load_leagues(find_code_file(LEAGUES_CSV))
     problems = publish_r2.publish(leagues, remote(), f"{target}/{folder}", WORK, rclone, log, gh)
     if problems:
